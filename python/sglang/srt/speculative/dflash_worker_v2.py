@@ -43,7 +43,10 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_sampler_capture_hook,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_utils import assign_req_to_token_pool_func
+from sglang.srt.speculative.spec_utils import (
+    assign_req_to_token_pool_func,
+    get_plan_stream,
+)
 from sglang.srt.utils import get_available_gpu_memory, is_cuda, is_hip, is_npu
 
 _is_npu = is_npu()
@@ -128,6 +131,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
+        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
         self._warned_sampling_fallback = False
         self._logged_first_verify = False
@@ -230,6 +234,39 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_id_bufs: List[torch.Tensor] = []
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+
+    def _record_verify_plan_input_ready(self):
+        if self.plan_stream is None:
+            return None
+
+        device_module = torch.get_device_module(self.device)
+        ready = device_module.Event()
+        ready.record(stream=device_module.current_stream())
+        return ready
+
+    def _prepare_target_verify(
+        self,
+        verify_input: DFlashVerifyInput,
+        batch: ScheduleBatch,
+        plan_input_ready,
+    ):
+        if self.plan_stream is not None:
+            assert plan_input_ready is not None
+            # Wait only for token-independent verify inputs, leaving the draft
+            # forward and proposal sampling free to overlap with this plan.
+            self.plan_stream.wait_event(plan_input_ready)
+
+        with self.plan_stream_ctx:
+            verify_forward_batch, can_run_cuda_graph = verify_input.prepare_for_verify(
+                batch, self.target_worker
+            )
+
+        if self.plan_stream is not None:
+            torch.get_device_module(self.device).current_stream().wait_stream(
+                self.plan_stream
+            )
+
+        return verify_forward_batch, can_run_cuda_graph
 
     @property
     def draft_worker(self):
@@ -1474,6 +1511,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.NULL,
         )
 
+        draft_tokens = self._draft_block_tokens_buf[:bs]
+        if self.plan_stream is not None:
+            # Graph load_batch may copy this placeholder on the plan stream;
+            # graph execution recopies the finalized tokens after the stream join.
+            draft_tokens.copy_(block_ids)
+        else:
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
+        # Everything the verify metadata planner consumes is now enqueued. Keep
+        # this fence before the draft forward so planning can hide under it.
+        plan_input_ready = self._record_verify_plan_input_ready()
+
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
@@ -1494,8 +1542,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 lm_head=lm_head,
             ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
         # --- 2) Target verify.
@@ -1528,8 +1574,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.reserved_seq_lens_cpu
             batch.seq_lens_sum = int(draft_input.reserved_seq_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch, self.target_worker
+        verify_forward_batch, _ = self._prepare_target_verify(
+            verify_input,
+            batch,
+            plan_input_ready,
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
